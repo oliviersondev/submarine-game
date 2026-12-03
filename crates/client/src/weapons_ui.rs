@@ -143,10 +143,14 @@ pub fn spawn(parent: &mut ChildSpawnerCommands) {
 
 fn layout(
     window: Single<&Window, With<bevy::window::PrimaryWindow>>,
+    state: Res<GameState>,
+    player: Res<LocalPlayer>,
     mut grids: Query<&mut Node, With<WeaponGrid>>,
 ) {
+    let weapons_human = state.lobby.as_ref().is_some_and(|lobby| lobby.slots.iter().any(|slot| slot.role == CrewRole::Weapons && matches!(slot.occupant, shared::RoleOccupant::Human { .. })));
+    let captain_human_weapons = player.role == Some(CrewRole::Captain) && weapons_human;
     let columns = if window.width() >= 960.0 {
-        9
+        if captain_human_weapons { 8 } else { 9 }
     } else if window.width() >= 600.0 {
         5
     } else {
@@ -276,7 +280,7 @@ fn buttons(
                     }
                     TubePhase::Flooded => PlayerCommand::PurgeTube(ui.tube as u8),
                     _ => {
-                        ui.notice = tube_guidance(weapons, &tactical.shared_tracks, &ui, false);
+                        ui.notice = tube_guidance(weapons, &tactical.shared_tracks, &ui, false, false);
                         continue;
                     }
                 };
@@ -309,7 +313,7 @@ fn buttons(
                         .and_then(|s| s.as_ref())
                         .is_some_and(|s| s.launch_allowed)
                 {
-                    ui.notice = tube_guidance(weapons, &tactical.shared_tracks, &ui, false);
+                    ui.notice = tube_guidance(weapons, &tactical.shared_tracks, &ui, false, false);
                     continue;
                 }
                 let shot = (ui.tube as u8, settings);
@@ -343,8 +347,17 @@ fn update(
             Without<ActionLabel>,
         ),
     >,
-    mut actions: Query<(&Action, &mut BackgroundColor)>,
+    mut actions: Query<(&Action, &mut BackgroundColor, &mut Visibility, &mut Node)>,
 ) {
+    let captain = player.role == Some(CrewRole::Captain);
+    let weapons_human = state.lobby.as_ref().is_some_and(|lobby| lobby.slots.iter().any(|slot| slot.role == CrewRole::Weapons && matches!(slot.occupant, shared::RoleOccupant::Human { .. })));
+    for (action, _, mut visibility, mut node) in &mut actions {
+        if matches!(action, Action::Configure) {
+            let hide = captain && weapons_human;
+            *visibility = if hide { Visibility::Hidden } else { Visibility::Inherited };
+            node.display = if hide { Display::None } else { Display::Flex };
+        }
+    }
     let Some(weapons) = &state.weapons else {
         return;
     };
@@ -356,7 +369,7 @@ fn update(
         for mut text in &mut status {
             **text = "Armement indisponible : aucun tube recu. Attendre la synchronisation.".into();
         }
-        for (_, mut color) in &mut actions {
+        for (_, mut color, _, _) in &mut actions {
             *color = BackgroundColor(Color::srgb(0.045, 0.065, 0.075));
         }
         return;
@@ -486,7 +499,9 @@ fn update(
             .map(|v| format!("SELECTION : Visuel {} / r{} / {}\nObservation {:.1}s / age {:.0}s / relevement {:.0} deg\nEstimations : {:.0}m / cap {:.0} deg / {:.1} kn (non confirmees)",
                 v.contact.0, v.revision, crate::periscope_ui::kind_label(v.kind), v.observed_at, weapons.visual_target_age, v.bearing, v.distance, v.heading, v.speed)))
         .unwrap_or_else(|| "Aucune source de tir : partager une piste sonar ou appliquer une estimation au periscope".into());
-    let guidance = tube_guidance(weapons, tracks, &ui, player.role == Some(CrewRole::Captain));
+    let captain = player.role == Some(CrewRole::Captain);
+    let weapons_human = state.lobby.as_ref().is_some_and(|lobby| lobby.slots.iter().any(|slot| slot.role == CrewRole::Weapons && matches!(slot.occupant, shared::RoleOccupant::Human { .. })));
+    let guidance = tube_guidance(weapons, tracks, &ui, captain, weapons_human);
     let configured = tube.settings.map_or_else(|| "CONFIGURATION APPLIQUEE : aucune cible.".into(), |s|
         format!("CONFIGURATION APPLIQUEE : {} / torpille {:.0}m / correction cap {:+.0} deg / vit. {:+.0} kn", s.target, s.depth, s.heading_correction, s.speed_correction));
     for mut text in &mut status {
@@ -496,7 +511,6 @@ fn update(
             weapons.reserve, weapons.torpedoes.len(), if tube.authorized { "OUI" } else { "NON" },
             configured, guidance, solution, feedback, ui.notice, event);
     }
-    let captain = player.role == Some(CrewRole::Captain);
     for (ActionLabel(action), mut text) in &mut labels {
         **text = match action {
             Action::Target => format!(
@@ -539,7 +553,11 @@ fn update(
             .into(),
         };
     }
-    for (action, mut color) in &mut actions {
+    for (action, mut color, mut visibility, mut node) in &mut actions {
+        if matches!(action, Action::Configure) && captain {
+            *visibility = if weapons_human { Visibility::Hidden } else { Visibility::Inherited };
+            node.display = if weapons_human { Display::None } else { Display::Flex };
+        }
         let enabled = match action {
             Action::Target => !targets.is_empty(),
             Action::Tube | Action::Field => true,
@@ -615,6 +633,7 @@ fn tube_guidance(
     tracks: &[shared::TrackEstimate],
     ui: &WeaponUi,
     captain: bool,
+    weapons_human: bool,
 ) -> String {
     let Some(tube) = weapons.tubes.get(ui.tube) else {
         return "Tube indisponible : attendre la synchronisation de l'armement.".into();
@@ -624,7 +643,9 @@ fn tube_guidance(
     if let Some(settings) = tube.settings {
         if matches!(settings.target, ShotTarget::Sonar(id) if !tracks.iter().any(|track| track.id == id))
         {
-            let recovery = if captain {
+            let recovery = if captain && weapons_human {
+                "Demander a l'Armement de reconfigurer ce tube."
+            } else if captain {
                 "Demander a l'Armement de reconfigurer ce tube, ou donner un nouvel Ordre bot."
             } else {
                 "Choisir une piste partagee puis Configurer."
@@ -659,8 +680,10 @@ fn tube_guidance(
         TubePhase::Loading | TubePhase::Flooding | TubePhase::Opening | TubePhase::Closing | TubePhase::Purging =>
             format!("EN COURS : {}. Attendre {:.0}s ; ne pas relancer l'operation.", phase_label(tube.phase), tube.remaining_seconds.ceil()),
         TubePhase::Empty if weapons.reserve == 0 => "STOCK VIDE : aucune torpille en reserve. Verifier les autres tubes deja charges.".into(),
+        TubePhase::Empty if captain && weapons_human => "PROCHAINE ETAPE : demander a l'Armement de charger et configurer un tube.".into(),
         TubePhase::Empty if captain => "PROCHAINE ETAPE : donner un Ordre bot ou demander a l'Armement de charger et configurer un tube.".into(),
         TubePhase::Empty => "PROCHAINE ETAPE : Charger, puis attendre la fin du chargement.".into(),
+        TubePhase::Loaded if tube.settings.is_none() && captain && weapons_human => "PROCHAINE ETAPE : demander a l'Armement de configurer ce tube sur une piste partagee.".into(),
         TubePhase::Loaded if tube.settings.is_none() && captain => "PROCHAINE ETAPE : demander a l'Armement de configurer ce tube, ou donner un Ordre bot sur une piste partagee.".into(),
         TubePhase::Loaded if tube.settings.is_none() => "PROCHAINE ETAPE : choisir une piste et appuyer sur Configurer. Une torpille chargee ne suffit pas pour inonder.".into(),
         TubePhase::Loaded if captain => "PROCHAINE ETAPE : l'Armement doit Inonder puis Ouvrir le tube.".into(),
@@ -742,10 +765,10 @@ mod tests {
             ..default()
         };
         assert!(!pending_configuration(&ui, Some(settings)));
-        assert!(!tube_guidance(&weapons, &[], &ui, false).contains("piste perdue"));
+        assert!(!tube_guidance(&weapons, &[], &ui, false, false).contains("piste perdue"));
         ui.depth += 1.0;
         assert!(pending_configuration(&ui, Some(settings)));
-        assert!(tube_guidance(&weapons, &[], &ui, false).contains("REGLAGES NON APPLIQUES"));
+        assert!(tube_guidance(&weapons, &[], &ui, false, false).contains("REGLAGES NON APPLIQUES"));
         weapons.visual_target.as_mut().unwrap().revision = 2;
         assert_eq!(
             available_targets(&[], &weapons),
@@ -760,13 +783,16 @@ mod tests {
             target: Some(ShotTarget::Sonar(TrackId(48))),
             ..default()
         };
-        let text = tube_guidance(&weapons, &[], &ui, false);
+        let text = tube_guidance(&weapons, &[], &ui, false, false);
         assert!(text.contains("vise P41, piste perdue"));
         assert!(text.contains("SELECTION NON APPLIQUEE"));
         assert!(text.contains("Configurer"));
         assert!(!text.contains("PRET A TIRER"));
-        let captain = tube_guidance(&weapons, &[], &ui, true);
+        let captain = tube_guidance(&weapons, &[], &ui, true, false);
         assert!(captain.contains("Ordre bot"));
+        let human_weapons = tube_guidance(&weapons, &[], &ui, true, true);
+        assert!(!human_weapons.contains("Ordre bot"));
+        assert!(human_weapons.contains("Demander a l'Armement"));
         assert!(!captain.contains("SELECTION NON APPLIQUEE"));
     }
 
@@ -780,14 +806,14 @@ mod tests {
             target: Some(ShotTarget::Sonar(TrackId(41))),
             ..default()
         };
-        let text = tube_guidance(&weapons, &[], &ui, false);
+        let text = tube_guidance(&weapons, &[], &ui, false, false);
         assert!(text.contains("Vitesse cible inconnue"));
         assert!(text.contains("Attendre 2s"));
         let invalid = WeaponUi {
             tube: 9,
             ..default()
         };
-        assert!(tube_guidance(&weapons, &[], &invalid, false).contains("Tube indisponible"));
+        assert!(tube_guidance(&weapons, &[], &invalid, false, false).contains("Tube indisponible"));
     }
 
     #[test]
