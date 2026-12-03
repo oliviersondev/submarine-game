@@ -83,11 +83,15 @@ enum ButtonAppearance {
 struct Panel;
 #[derive(Component)]
 struct CommandPanels;
+
+#[derive(Component)]
+struct BotVisualOrderRow;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum StationSection {
     Periscope,
     Pilot,
     Weapons,
+    TacticalEstimate,
 }
 #[derive(Component)]
 struct Toggle;
@@ -135,6 +139,7 @@ impl Plugin for PeriscopeUiPlugin {
                     buttons,
                     update_toggle_label,
                     update_command_layout,
+                    update_station_sections,
                     scroll_panel,
                     update,
                     update_shared_contacts,
@@ -217,8 +222,8 @@ fn action_section(action: Action) -> StationSection {
         Action::Distance(_)
         | Action::TargetHeading(_)
         | Action::TargetSpeed(_)
-        | Action::ApplyEstimate
-        | Action::OrderVisual => StationSection::Weapons,
+        | Action::ApplyEstimate => StationSection::TacticalEstimate,
+        Action::OrderVisual => StationSection::Weapons,
         _ => StationSection::Periscope,
     }
 }
@@ -247,7 +252,7 @@ impl StationSection {
                 Color::srgb(0.07, 0.13 + strength, 0.27 + strength),
                 Color::srgb(0.35, 0.52 + strength, 0.75 + strength),
             ),
-            Self::Weapons => (
+            Self::Weapons | Self::TacticalEstimate => (
                 Color::srgb(0.25 + strength, 0.16 + strength, 0.055),
                 Color::srgb(0.75 + strength, 0.53 + strength, 0.20),
             ),
@@ -282,6 +287,7 @@ fn section(
                 StationSection::Periscope => Color::srgb(0.02, 0.085, 0.10),
                 StationSection::Pilot => Color::srgb(0.025, 0.045, 0.095),
                 StationSection::Weapons => Color::srgb(0.09, 0.06, 0.025),
+                StationSection::TacticalEstimate => Color::srgb(0.025, 0.075, 0.085),
             }),
         ))
         .with_children(|card| {
@@ -304,14 +310,17 @@ fn section(
 }
 
 fn action_row(parent: &mut ChildSpawnerCommands, actions: &[(Action, &str)]) {
-    parent
-        .spawn(Node {
-            width: percent(100),
-            column_gap: px(6),
-            flex_shrink: 0.0,
-            ..default()
-        })
-        .with_children(|row| {
+    let bot_visual_order = actions.iter().any(|(action, _)| matches!(action, Action::OrderVisual));
+    let mut row = parent.spawn(Node {
+        width: percent(100),
+        column_gap: px(6),
+        flex_shrink: 0.0,
+        ..default()
+    });
+    if bot_visual_order {
+        row.insert(BotVisualOrderRow);
+    }
+    row.with_children(|row| {
             for &(action, text) in actions {
                 button(row, action, text);
             }
@@ -320,6 +329,43 @@ fn action_row(parent: &mut ChildSpawnerCommands, actions: &[(Action, &str)]) {
 
 fn wide_command_layout(width: f32) -> bool {
     width >= 960.0
+}
+
+fn station_section_hidden(section: StationSection, pilot_human: bool, weapons_human: bool) -> bool {
+    matches!(
+        (section, pilot_human, weapons_human),
+        (StationSection::Pilot, true, _) | (StationSection::Weapons, _, true)
+    )
+}
+
+fn bot_visual_order_hidden(weapons_human: bool) -> bool {
+    weapons_human
+}
+
+fn update_station_sections(
+    state: Res<GameState>,
+    mut sections: Query<(&StationSection, &mut Visibility, &mut Node)>,
+    mut buttons: Query<(&Action, &mut Visibility, &mut Node), (Without<StationSection>, Without<BotVisualOrderRow>)>,
+    mut bot_order_rows: Query<&mut Node, (With<BotVisualOrderRow>, Without<StationSection>)>,
+) {
+    let human = |role| state.lobby.as_ref().is_some_and(|lobby| lobby.slots.iter().any(|slot| slot.role == role && matches!(slot.occupant, shared::RoleOccupant::Human { .. })));
+    let pilot_human = human(CrewRole::Pilot);
+    let weapons_human = human(CrewRole::Weapons);
+    for (section, mut visibility, mut node) in &mut sections {
+        let hide = station_section_hidden(*section, pilot_human, weapons_human);
+        *visibility = if hide { Visibility::Hidden } else { Visibility::Inherited };
+        node.display = if hide { Display::None } else { Display::Flex };
+    }
+    let hide_bot_attack = bot_visual_order_hidden(human(CrewRole::Weapons));
+    for (action, mut visibility, mut node) in &mut buttons {
+        if matches!(action, Action::OrderVisual) {
+            *visibility = if hide_bot_attack { Visibility::Hidden } else { Visibility::Inherited };
+            node.display = if hide_bot_attack { Display::None } else { Display::Flex };
+        }
+    }
+    for mut node in &mut bot_order_rows {
+        node.display = if hide_bot_attack { Display::None } else { Display::Flex };
+    }
 }
 
 fn update_command_layout(
@@ -630,21 +676,23 @@ fn spawn(mut commands: Commands) {
                     action_row(pilot, &[(Action::PilotDepth(-2.0), "PROFONDEUR -2 m"), (Action::PilotDepth(2.0), "PROFONDEUR +2 m")]);
                     action_row(pilot, &[(Action::OrderPilot, "TRANSMETTRE AU PILOTE")]);
                 });
-                section(orders, StationSection::Weapons, "ARMEMENT // PREPARER L'ATTAQUE", "Hypotheses sur la cible observee au periscope.", |weapons| {
-                    weapons.spawn((EstimateStatus, Text::new("ESTIMATIONS LOCALES"),
+                section(orders, StationSection::TacticalEstimate, "DESIGNATION TACTIQUE", "Estimation et partage d'une observation visuelle avec l'Armement.", |tactical| {
+                    tactical.spawn((EstimateStatus, Text::new("ESTIMATIONS LOCALES"),
                         TextFont { font_size: FontSize::Px(12.0), ..default() }, TextColor(Color::WHITE),
                         Node { flex_shrink: 0.0, ..default() }));
-                    action_row(weapons, &[(Action::Distance(-100.0), "DISTANCE CIBLE -100 m"), (Action::Distance(100.0), "DISTANCE CIBLE +100 m")]);
-                    action_row(weapons, &[(Action::TargetHeading(-5.0), "CAP CIBLE -5 deg"), (Action::TargetHeading(5.0), "CAP CIBLE +5 deg")]);
-                    action_row(weapons, &[(Action::TargetSpeed(-1.0), "VITESSE CIBLE -1 kn"), (Action::TargetSpeed(1.0), "VITESSE CIBLE +1 kn")]);
-                    label(weapons, "Transmettre remplace la designation visuelle et annule les anciennes autorisations de tir visuelles.");
-                    action_row(weapons, &[(Action::ApplyEstimate, "TRANSMETTRE A L'ARMEMENT")]);
-                    weapons.spawn((AppliedEstimateStatus, Text::new("AUCUNE DESIGNATION TRANSMISE"),
+                    action_row(tactical, &[(Action::Distance(-100.0), "DISTANCE CIBLE -100 m"), (Action::Distance(100.0), "DISTANCE CIBLE +100 m")]);
+                    action_row(tactical, &[(Action::TargetHeading(-5.0), "CAP CIBLE -5 deg"), (Action::TargetHeading(5.0), "CAP CIBLE +5 deg")]);
+                    action_row(tactical, &[(Action::TargetSpeed(-1.0), "VITESSE CIBLE -1 kn"), (Action::TargetSpeed(1.0), "VITESSE CIBLE +1 kn")]);
+                    label(tactical, "Transmettre remplace la designation visuelle et annule les anciennes autorisations de tir visuelles.");
+                    action_row(tactical, &[(Action::ApplyEstimate, "TRANSMETTRE A L'ARMEMENT")]);
+                    tactical.spawn((AppliedEstimateStatus, Text::new("AUCUNE DESIGNATION TRANSMISE"),
                         TextFont { font_size: FontSize::Px(12.0), ..default() }, TextColor(Color::srgb(0.95, 0.80, 0.50)),
                         Node { padding: UiRect::all(px(8)), border: UiRect::all(px(1)), flex_shrink: 0.0, ..default() },
                         BorderColor::all(Color::srgb(0.45, 0.32, 0.12)), BackgroundColor(Color::srgb(0.055, 0.04, 0.02))));
+                });
+                section(orders, StationSection::Weapons, "ARMEMENT // PREPARER L'ATTAQUE", "Preparation des tubes par le bot Armement.", |weapons| {
                     action_row(weapons, &[(Action::OrderVisual, "ORDONNER LA PREPARATION")]);
-                    label(weapons, "Puis CARTE : choisir le tube configure et AUTORISER. Avec un Armement humain, lui demander la preparation.");
+                    label(weapons, "Puis CARTE : choisir le tube configure et AUTORISER.");
                 });
             });
         });
@@ -1225,6 +1273,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn station_sections_follow_effective_occupancy_in_the_real_system() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        app.init_resource::<GameState>();
+        app.add_systems(Startup, spawn);
+        app.update();
+        for (pilot_human, weapons_human) in [(false, false), (true, false), (false, true), (true, true)] {
+            let occupant = |human| if human {
+                shared::RoleOccupant::Human { player_id: shared::PlayerId(1), ready: true }
+            } else {
+                shared::RoleOccupant::Bot
+            };
+            app.world_mut().resource_mut::<GameState>().lobby = Some(shared::LobbySnapshot {
+                briefing: shared::MissionBriefing::level_one(1),
+                room_id: shared::RoomId("TEST".into()),
+                phase: shared::LobbyPhase::Running,
+                slots: vec![
+                    shared::RoleSlot { role: CrewRole::Pilot, occupant: occupant(pilot_human) },
+                    shared::RoleSlot { role: CrewRole::Weapons, occupant: occupant(weapons_human) },
+                ],
+            });
+            app.world_mut().run_system_once(update_station_sections).unwrap();
+            let world = app.world_mut();
+            for (section, node) in world.query::<(&StationSection, &Node)>().iter(world) {
+                let expected_hidden = match section {
+                    StationSection::Pilot => pilot_human,
+                    StationSection::Weapons => weapons_human,
+                    _ => false,
+                };
+                assert_eq!(node.display, if expected_hidden { Display::None } else { Display::Flex });
+            }
+            let share = world
+                .query_filtered::<&Visibility, With<Action>>()
+                .iter(world)
+                .any(|visibility| *visibility == Visibility::Inherited);
+            assert!(share, "tactical actions remain available for {pilot_human}/{weapons_human}");
+        }
+    }
+
+    #[test]
     fn every_command_button_reserves_content_width_for_its_label() {
         let mut app = App::new();
         app.add_systems(Startup, spawn);
@@ -1293,7 +1382,23 @@ mod tests {
         app.add_systems(Startup, spawn);
         app.update();
         let world = app.world_mut();
-        assert_eq!(world.query::<&StationSection>().iter(world).count(), 3);
+        assert_eq!(world.query::<&StationSection>().iter(world).count(), 4);
+        let panels = world
+            .query_filtered::<&Children, With<CommandPanels>>()
+            .single(world)
+            .unwrap();
+        let section_order: Vec<_> = panels
+            .iter()
+            .filter_map(|entity| world.get::<StationSection>(entity).copied())
+            .collect();
+        assert_eq!(
+            section_order,
+            vec![
+                StationSection::Pilot,
+                StationSection::TacticalEstimate,
+                StationSection::Weapons,
+            ]
+        );
         let actions: Vec<_> = world
             .query::<(Entity, &Action)>()
             .iter(world)
