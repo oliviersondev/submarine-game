@@ -40,6 +40,11 @@ pub struct CommandQueue {
 }
 
 impl CommandQueue {
+    #[cfg(test)]
+    pub(crate) fn queued_mission_commands(&self) -> &[MissionCommand] {
+        &self.mission
+    }
+
     pub fn push(&mut self, command: PlayerCommand) {
         match &command {
             PlayerCommand::SetHeading(value) => self.heading_intent = Some(*value),

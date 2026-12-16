@@ -769,6 +769,91 @@ mod tests {
     }
 
     #[test]
+    fn manual_estimate_is_applied_without_designation_and_only_captain_can_authorize() {
+        let (weapons_tx, mut weapons_rx) = mpsc::channel(4);
+        let (captain_tx, mut captain_rx) = mpsc::channel(4);
+        let players = HashMap::from([
+            (PlayerId(1), (CrewRole::Weapons, weapons_tx)),
+            (PlayerId(2), (CrewRole::Captain, captain_tx)),
+        ]);
+        let humans = HashSet::from([CrewRole::Weapons, CrewRole::Captain]);
+        let mut sim = Simulation::new();
+        sim.apply_command(PlayerCommand::LoadTube(0)).unwrap();
+        sim.tick(shared::WeaponsConfig::default().load_seconds);
+        let settings = shared::ShotSettings::for_source(shared::ShotTarget::Manual {
+            map_x: 0.0,
+            map_y: 1000.0,
+        });
+        let send = |sim: &mut Simulation, role, player_id, command| {
+            let mut request = request(role, GameRoomAction::Player(command));
+            request.player_id = PlayerId(player_id);
+            handle_command(sim, &players, &humans, request);
+        };
+        let configure = PlayerCommand::ConfigureShot { tube: 0, settings };
+        send(&mut sim, CrewRole::Weapons, 1, configure);
+        assert!(matches!(
+            weapons_rx.try_recv().unwrap().payload,
+            ServerPayload::CommandAccepted { .. }
+        ));
+        let measured = sim.weapons_measurements();
+        assert!(measured.visual_target.is_none());
+        assert_eq!(measured.tubes[0].settings, Some(settings));
+        assert!(measured.tubes[1].settings.is_none());
+        assert!(!measured.tubes[0].authorized);
+
+        let authorize = PlayerCommand::AuthorizeShot { tube: 0, settings };
+        send(&mut sim, CrewRole::Weapons, 1, authorize.clone());
+        assert!(matches!(
+            weapons_rx.try_recv().unwrap().payload,
+            ServerPayload::Error { .. }
+        ));
+        assert!(!sim.weapons_measurements().tubes[0].authorized);
+        send(&mut sim, CrewRole::Captain, 2, authorize);
+        assert!(matches!(
+            captain_rx.try_recv().unwrap().payload,
+            ServerPayload::CommandAccepted { .. }
+        ));
+        assert!(sim.weapons_measurements().tubes[0].authorized);
+
+        let invalid = shared::ShotSettings::for_source(shared::ShotTarget::Manual {
+            map_x: f32::NAN,
+            map_y: 800.0,
+        });
+        send(
+            &mut sim,
+            CrewRole::Weapons,
+            1,
+            PlayerCommand::ConfigureShot { tube: 0, settings: invalid },
+        );
+        assert!(matches!(
+            weapons_rx.try_recv().unwrap().payload,
+            ServerPayload::Error { error: ProtocolError::InvalidShotSettings, .. }
+        ));
+        let after_invalid = sim.weapons_measurements();
+        assert_eq!(after_invalid.tubes[0].settings, Some(settings));
+        assert!(after_invalid.tubes[0].authorized);
+
+        let replacement = shared::ShotSettings::for_source(shared::ShotTarget::Manual {
+            map_x: 100.0,
+            map_y: 800.0,
+        });
+        send(
+            &mut sim,
+            CrewRole::Weapons,
+            1,
+            PlayerCommand::ConfigureShot { tube: 0, settings: replacement },
+        );
+        assert!(matches!(
+            weapons_rx.try_recv().unwrap().payload,
+            ServerPayload::CommandAccepted { .. }
+        ));
+        let after_replacement = sim.weapons_measurements();
+        assert_eq!(after_replacement.tubes[0].settings, Some(replacement));
+        assert!(!after_replacement.tubes[0].authorized);
+        assert!(after_replacement.tubes[1].settings.is_none());
+    }
+
+    #[test]
     fn weapons_bot_order_cannot_override_a_human() {
         let (tx, mut rx) = mpsc::channel(2);
         let players = HashMap::from([(PlayerId(1), (CrewRole::Captain, tx))]);
