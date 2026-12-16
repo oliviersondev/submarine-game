@@ -109,6 +109,13 @@ fn update(
         if !state.game_started {
             continue;
         }
+        // Manual estimates are private fire-control inputs, not chart contacts.
+        // Hide their solution preview while preserving launched torpedo trails.
+        let manual_solution = weapons.tubes.get(ui.tube).and_then(|tube| tube.settings)
+            .is_some_and(|settings| matches!(settings.target, shared::ShotTarget::Manual { .. }));
+        if manual_solution && matches!(mark, Mark::Legend | Mark::Preview(_) | Mark::Intercept) {
+            continue;
+        }
         let position = match *mark {
             Mark::Legend => {
                 if weapons

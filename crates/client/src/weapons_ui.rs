@@ -10,6 +10,8 @@ pub(crate) struct WeaponUi {
     depth: f32,
     heading: f32,
     speed: f32,
+    map_x: f32,
+    map_y: f32,
     field: u8,
     confirmation: Option<(u8, ShotSettings)>,
     notice: String,
@@ -23,6 +25,8 @@ impl Default for WeaponUi {
             depth: 4.0,
             heading: 0.0,
             speed: 0.0,
+            map_x: 0.0,
+            map_y: 1000.0,
             field: 0,
             confirmation: None,
             notice: String::new(),
@@ -195,22 +199,27 @@ fn buttons(
         match action {
             Action::Tube => {
                 ui.tube = (ui.tube + 1) % weapons.tubes.len();
-                if let Some(settings) = weapons.tubes.get(ui.tube).and_then(|tube| tube.settings) {
+                ui.confirmation = None;
+                ui.notice.clear();
+                let applied = weapons.tubes.get(ui.tube).and_then(|tube| tube.settings);
+                if role == CrewRole::Weapons {
+                    // A player's unapplied draft belongs to the tube they just left.
+                    restore_tube_draft(&mut ui, applied);
+                } else if let Some(settings) = applied
+                    .filter(|settings| !matches!(settings.target, ShotTarget::Manual { .. }))
+                {
+                    // Preserve the existing bot-source prefill for configured tubes.
+                    // A blank or manual tube must not replace the Captain's choice.
                     ui.target = Some(settings.target);
-                    ui.depth = settings.depth;
-                    ui.heading = settings.heading_correction;
-                    ui.speed = settings.speed_correction;
                 }
             }
             Action::Target => {
-                let targets = available_targets(&tactical.shared_tracks, weapons);
-                let index = targets
-                    .iter()
-                    .position(|t| Some(*t) == ui.target)
+                let targets = available_targets(&tactical.shared_tracks, weapons, ui.map_x, ui.map_y, role == CrewRole::Weapons);
+                let index = targets.iter().position(|t| Some(*t) == ui.target)
                     .map_or(0, |i| (i + 1) % targets.len().max(1));
                 ui.target = targets.get(index).copied();
             }
-            Action::Field => ui.field = (ui.field + 1) % 3,
+            Action::Field => ui.field = (ui.field + 1) % 5,
             Action::Minus | Action::Plus if role == CrewRole::Weapons => {
                 let delta = if matches!(action, Action::Minus) {
                     -1.0
@@ -230,14 +239,23 @@ fn buttons(
                         )
                     }
                     1 => ui.heading = (ui.heading + delta * 5.0).clamp(-45.0, 45.0),
-                    _ => ui.speed = (ui.speed + delta).clamp(-10.0, 10.0),
+                    2 => ui.speed = (ui.speed + delta).clamp(-10.0, 10.0),
+                    3 => ui.map_x = (ui.map_x + delta * 100.0).clamp(-100_000.0, 100_000.0),
+                    _ => ui.map_y = (ui.map_y + delta * 100.0).clamp(-100_000.0, 100_000.0),
                 }
             }
             Action::Configure => {
-                let Some(target) = ui.target else {
+                let Some(target) = ui.target.map(|target| match target {
+                    ShotTarget::Manual { .. } => ShotTarget::Manual { map_x: ui.map_x, map_y: ui.map_y },
+                    other => other,
+                }) else {
                     ui.notice = "Choisir une piste sonar ou une designation visuelle".into();
                     continue;
                 };
+                if role == CrewRole::Captain && matches!(target, ShotTarget::Manual { .. }) {
+                    ui.notice = "Une estimation manuelle ne peut pas etre transmise a l'Armement bot.".into();
+                    continue;
+                }
                 if role == CrewRole::Captain {
                     commands.push(PlayerCommand::OrderWeaponsBot { target });
                 } else {
@@ -377,6 +395,10 @@ fn update(
     if ui.tube >= weapons.tubes.len() {
         ui.tube = 0;
         ui.confirmation = None;
+        ui.notice.clear();
+        if player.role == Some(CrewRole::Weapons) {
+            restore_tube_draft(&mut ui, weapons.tubes[0].settings);
+        }
     }
     let Some(tube) = weapons.tubes.get(ui.tube) else {
         return;
@@ -396,13 +418,17 @@ fn update(
         .as_ref()
         .map(|t| t.shared_tracks.as_slice())
         .unwrap_or(&[]);
-    let targets = available_targets(tracks, weapons);
-    if !targets.iter().any(|t| Some(*t) == ui.target) {
+    let targets = available_targets(tracks, weapons, ui.map_x, ui.map_y, player.role == Some(CrewRole::Weapons));
+    let selected_target_is_available = selection_is_available(ui.target, &targets, player.role == Some(CrewRole::Weapons));
+    if !selected_target_is_available {
         if let Some(lost) = ui.target {
             ui.notice = format!("Source selectionnee {} perdue ou remplacee. La selection change ; la configuration du tube reste inchangee.", lost);
         }
         ui.target = targets.first().copied();
         ui.confirmation = None;
+    } else if matches!(ui.target, Some(ShotTarget::Manual { .. })) {
+        // Manual source identity is the variant; coordinates are editable payload.
+        ui.target = Some(ShotTarget::Manual { map_x: ui.map_x, map_y: ui.map_y });
     }
     if ui.confirmation.is_some_and(|(index, settings)| {
         index as usize != ui.tube
@@ -429,6 +455,8 @@ fn update(
     let field = match ui.field {
         0 => format!("Prof. torpille {:.0}m", ui.depth),
         1 => format!("Correction cap cible {:+.0} deg", ui.heading),
+        3 => format!("Est. carte X {:.0}m", ui.map_x),
+        4 => format!("Est. carte Y {:.0}m", ui.map_y),
         _ => format!("Correction vit. cible {:+.0} kn", ui.speed),
     };
     let feedback = state
@@ -498,12 +526,15 @@ fn update(
         .or_else(|| weapons.visual_target.filter(|v| Some(ShotTarget::Visual(v.revision)) == ui.target)
             .map(|v| format!("SELECTION : Visuel {} / r{} / {}\nObservation {:.1}s / age {:.0}s / relevement {:.0} deg\nEstimations : {:.0}m / cap {:.0} deg / {:.1} kn (non confirmees)",
                 v.contact.0, v.revision, crate::periscope_ui::kind_label(v.kind), v.observed_at, weapons.visual_target_age, v.bearing, v.distance, v.heading, v.speed)))
+        .or_else(|| matches!(ui.target, Some(ShotTarget::Manual { .. })).then(|| format!("SELECTION : Estimation manuelle / X {:.0}m / Y {:.0}m (non partagee)", ui.map_x, ui.map_y)))
         .unwrap_or_else(|| "Aucune source de tir : partager une piste sonar ou appliquer une estimation au periscope".into());
     let captain = player.role == Some(CrewRole::Captain);
     let weapons_human = state.lobby.as_ref().is_some_and(|lobby| lobby.slots.iter().any(|slot| slot.role == CrewRole::Weapons && matches!(slot.occupant, shared::RoleOccupant::Human { .. })));
     let guidance = tube_guidance(weapons, tracks, &ui, captain, weapons_human);
-    let configured = tube.settings.map_or_else(|| "CONFIGURATION APPLIQUEE : aucune cible.".into(), |s|
-        format!("CONFIGURATION APPLIQUEE : {} / torpille {:.0}m / correction cap {:+.0} deg / vit. {:+.0} kn", s.target, s.depth, s.heading_correction, s.speed_correction));
+    let configured = tube.settings.map_or_else(|| "CONFIGURATION APPLIQUEE : aucune cible.".into(), |s| {
+        let target = applied_target_description(s);
+        format!("CONFIGURATION APPLIQUEE : {} / torpille {:.0}m / correction cap {:+.0} deg / vit. {:+.0} kn", target, s.depth, s.heading_correction, s.speed_correction)
+    });
     for mut text in &mut status {
         **text = format!("{}\nTUBE {} {} // {} / {:.0}s\nReserve {} / courses suivies {} / autorisation {}\n{}\n{}\n{}\n{}\nDerniere action locale : {}\n{}",
             selected,
@@ -604,8 +635,19 @@ fn update(
     }
 }
 
+fn applied_target_description(settings: ShotSettings) -> String {
+    match settings.target {
+        ShotTarget::Manual { map_x, map_y } => format!("Estimation manuelle / X {:.0}m / Y {:.0}m", map_x, map_y),
+        other => other.to_string(),
+    }
+}
+
 fn pending_configuration(ui: &WeaponUi, applied: Option<ShotSettings>) -> bool {
-    ui.target.map(|target| ShotSettings {
+    let target = ui.target.map(|target| match target {
+        ShotTarget::Manual { .. } => ShotTarget::Manual { map_x: ui.map_x, map_y: ui.map_y },
+        other => other,
+    });
+    target.map(|target| ShotSettings {
         target,
         depth: ui.depth,
         heading_correction: ui.heading,
@@ -613,19 +655,40 @@ fn pending_configuration(ui: &WeaponUi, applied: Option<ShotSettings>) -> bool {
     }) != applied
 }
 
+fn restore_tube_draft(ui: &mut WeaponUi, applied: Option<ShotSettings>) {
+    ui.depth = applied.map_or(4.0, |settings| settings.depth);
+    ui.heading = applied.map_or(0.0, |settings| settings.heading_correction);
+    ui.speed = applied.map_or(0.0, |settings| settings.speed_correction);
+    ui.map_x = 0.0;
+    ui.map_y = 1000.0;
+    ui.target = applied.map(|settings| settings.target);
+    if let Some(ShotSettings { target: ShotTarget::Manual { map_x, map_y }, .. }) = applied {
+        ui.map_x = map_x;
+        ui.map_y = map_y;
+    }
+}
+
+fn selection_is_available(selection: Option<ShotTarget>, targets: &[ShotTarget], human_weapons: bool) -> bool {
+    match selection {
+        Some(ShotTarget::Manual { .. }) => human_weapons,
+        Some(target) => targets.contains(&target),
+        None => false,
+    }
+}
+
 fn available_targets(
     tracks: &[shared::TrackEstimate],
     weapons: &shared::WeaponsMeasurements,
+    map_x: f32,
+    map_y: f32,
+    include_manual: bool,
 ) -> Vec<ShotTarget> {
     tracks
         .iter()
         .map(|t| ShotTarget::Sonar(t.id))
-        .chain(
-            weapons
-                .visual_target
-                .map(|v| ShotTarget::Visual(v.revision)),
-        )
-        .collect()
+        .chain(weapons.visual_target.map(|v| ShotTarget::Visual(v.revision)))
+    .chain(include_manual.then_some(ShotTarget::Manual { map_x, map_y }))
+    .collect()
 }
 
 fn tube_guidance(
@@ -741,6 +804,153 @@ mod tests {
     }
 
     #[test]
+    fn applied_manual_summary_uses_server_settings_not_local_draft() {
+        let applied = ShotSettings::for_source(ShotTarget::Manual { map_x: 120.0, map_y: 800.0 });
+        let draft = ShotSettings::for_source(ShotTarget::Manual { map_x: 900.0, map_y: 700.0 });
+        assert_eq!(applied_target_description(applied), "Estimation manuelle / X 120m / Y 800m");
+        assert_ne!(applied_target_description(applied), applied_target_description(draft));
+    }
+
+    #[test]
+    fn manual_selection_survives_coordinate_edits_and_is_not_available_to_bot_orders() {
+        let weapons = lost_target();
+        let manual_before = ShotTarget::Manual { map_x: 0.0, map_y: 1000.0 };
+        let for_human = available_targets(&[], &weapons, 350.0, 1700.0, true);
+        assert!(selection_is_available(Some(manual_before), &for_human, true));
+        assert_eq!(for_human.last(), Some(&ShotTarget::Manual { map_x: 350.0, map_y: 1700.0 }));
+
+        let for_captain = available_targets(&[], &weapons, 350.0, 1700.0, false);
+        assert!(!for_captain.iter().any(|target| matches!(target, ShotTarget::Manual { .. })));
+        assert!(!selection_is_available(Some(manual_before), &for_captain, false));
+    }
+
+    #[test]
+    fn manual_edit_with_visual_source_queues_the_edited_estimate_only_for_weapons() {
+        let mut weapons = lost_target();
+        weapons.visual_target = Some(shared::VisualTargetEstimate {
+            revision: 1,
+            contact: shared::VisualContactId(4),
+            kind: shared::SilhouetteKind::SingleFunnelCargo,
+            bearing: 0.0,
+            observed_at: 0.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            distance: 1000.0,
+            heading: 90.0,
+            speed: 8.0,
+        });
+        let mut app = App::new();
+        let mut player = LocalPlayer::default();
+        player.role = Some(CrewRole::Weapons);
+        app.insert_resource(player)
+            .insert_resource(GameState {
+                game_started: true,
+                weapons: Some(weapons),
+                tactical: Some(shared::TacticalMeasurements { shared_tracks: vec![] }),
+                ..default()
+            })
+            .insert_resource(WeaponUi { field: 3, ..default() })
+            .init_resource::<CommandQueue>()
+            .add_message::<ButtonActivated>()
+            .add_systems(Update, (buttons, update).chain());
+        let source = app.world_mut().spawn(Action::Target).id();
+        let plus = app.world_mut().spawn(Action::Plus).id();
+        let field = app.world_mut().spawn(Action::Field).id();
+        let minus = app.world_mut().spawn(Action::Minus).id();
+        let configure = app.world_mut().spawn(Action::Configure).id();
+        app.update(); // Select the available visual source first.
+        for entity in [source, plus, field, minus, configure] {
+            app.world_mut().write_message(ButtonActivated(entity));
+            app.update();
+        }
+        let queued = app.world().resource::<CommandQueue>().queued_mission_commands();
+        assert!(matches!(queued, [shared::MissionCommand::Player {
+            command: PlayerCommand::ConfigureShot { tube: 0, settings }, ..
+        }] if settings.target == (ShotTarget::Manual { map_x: 100.0, map_y: 900.0 })));
+
+        // A stale manual selection must not send a bot order on the role change.
+        app.world_mut().resource_mut::<LocalPlayer>().role = Some(CrewRole::Captain);
+        app.world_mut().write_message(ButtonActivated(configure));
+        app.update();
+        assert_eq!(app.world().resource::<CommandQueue>().queued_mission_commands().len(), 1);
+    }
+
+    #[test]
+    fn captain_keeps_bot_source_when_switching_to_an_unconfigured_tube() {
+        for automatic_fallback in [false, true] {
+            let mut weapons = lost_target();
+            weapons.tubes[0].settings = None;
+            weapons.tubes.push(weapons.tubes[0].clone());
+            let tracks = [1, 2].map(|id| shared::TrackEstimate {
+                id: TrackId(id),
+                bearing: 0.0,
+                bearing_uncertainty: 0.0,
+                distance: Some(1000.0),
+                distance_uncertainty: None,
+                heading: None,
+                speed: None,
+                classification: shared::ContactClassification::Unknown,
+                confidence: 100.0,
+                last_observation_tick: 0,
+                shared: true,
+            });
+            let mut app = App::new();
+            let mut player = LocalPlayer::default();
+            player.role = Some(CrewRole::Captain);
+            app.insert_resource(player)
+                .insert_resource(GameState {
+                    game_started: true,
+                    weapons: Some(weapons),
+                    tactical: Some(shared::TacticalMeasurements { shared_tracks: tracks.into() }),
+                    ..default()
+                })
+                .insert_resource(WeaponUi { tube: usize::from(automatic_fallback), ..default() })
+                .init_resource::<CommandQueue>()
+                .add_message::<ButtonActivated>()
+                .add_systems(Update, (buttons, update).chain());
+            let source = app.world_mut().spawn(Action::Target).id();
+            let tube = app.world_mut().spawn(Action::Tube).id();
+            let configure = app.world_mut().spawn(Action::Configure).id();
+            app.update(); // P1 is the initial source.
+            app.world_mut().write_message(ButtonActivated(source)); // Select P2.
+            app.update();
+            if automatic_fallback {
+                app.world_mut().resource_mut::<GameState>().weapons.as_mut().unwrap().tubes.truncate(1);
+            } else {
+                app.world_mut().write_message(ButtonActivated(tube));
+            }
+            app.update();
+            assert_eq!(app.world().resource::<WeaponUi>().tube, usize::from(!automatic_fallback));
+            app.world_mut().write_message(ButtonActivated(configure));
+            app.update();
+            let queued = app.world().resource::<CommandQueue>().queued_mission_commands();
+            assert!(matches!(queued, [shared::MissionCommand::Player {
+                command: PlayerCommand::OrderWeaponsBot { target: ShotTarget::Sonar(TrackId(2)) }, ..
+            }]), "automatic_fallback={automatic_fallback}: {queued:?}");
+        }
+    }
+
+    #[test]
+    fn tube_switch_restores_applied_settings_or_discards_unapplied_draft() {
+        let mut ui = WeaponUi {
+            tube: 0,
+            target: Some(ShotTarget::Manual { map_x: 123.0, map_y: 456.0 }),
+            map_x: 123.0,
+            map_y: 456.0,
+            depth: 9.0,
+            ..default()
+        };
+        restore_tube_draft(&mut ui, None);
+        assert_eq!(ui.target, None);
+        assert_eq!((ui.map_x, ui.map_y, ui.depth), (0.0, 1000.0, 4.0));
+
+        let applied = ShotSettings { target: ShotTarget::Sonar(TrackId(12)), depth: 6.0, heading_correction: 5.0, speed_correction: 2.0 };
+        restore_tube_draft(&mut ui, Some(applied));
+        assert_eq!(ui.target, Some(applied.target));
+        assert_eq!((ui.map_x, ui.map_y, ui.depth), (0.0, 1000.0, 6.0));
+    }
+
+    #[test]
     fn visual_source_works_without_sonar_and_local_changes_suspend_firing() {
         let mut weapons = lost_target();
         weapons.visual_target = Some(shared::VisualTargetEstimate {
@@ -756,7 +966,7 @@ mod tests {
             speed: 8.0,
         });
         let target = ShotTarget::Visual(1);
-        assert_eq!(available_targets(&[], &weapons), vec![target]);
+        assert_eq!(available_targets(&[], &weapons, 10.0, 20.0, true), vec![target, ShotTarget::Manual { map_x: 10.0, map_y: 20.0 }]);
         let settings = ShotSettings::for_source(target);
         weapons.tubes[0].settings = Some(settings);
         weapons.solution_errors[0] = None;
@@ -771,8 +981,8 @@ mod tests {
         assert!(tube_guidance(&weapons, &[], &ui, false, false).contains("REGLAGES NON APPLIQUES"));
         weapons.visual_target.as_mut().unwrap().revision = 2;
         assert_eq!(
-            available_targets(&[], &weapons),
-            vec![ShotTarget::Visual(2)]
+            available_targets(&[], &weapons, 0.0, 1000.0, true),
+            vec![ShotTarget::Visual(2), ShotTarget::Manual { map_x: 0.0, map_y: 1000.0 }],
         );
     }
 
@@ -842,19 +1052,28 @@ mod tests {
         .insert_resource(WeaponUi {
             tube: 4,
             confirmation: Some((4, ShotSettings::for_target(TrackId(1)))),
+            target: Some(ShotTarget::Manual { map_x: 900.0, map_y: 700.0 }),
+            map_x: 900.0,
+            map_y: 700.0,
+            depth: 9.0,
             ..default()
         })
         .init_resource::<CommandQueue>()
+        .add_message::<ButtonActivated>()
         .add_systems(Update, (buttons, update).chain());
-        app.world_mut().spawn((Interaction::Pressed, Action::Tube));
         app.update();
         assert!(app.world().resource::<WeaponUi>().confirmation.is_none());
         let mut reduced = lost_target();
+        let applied = ShotSettings::for_source(ShotTarget::Manual { map_x: 100.0, map_y: 800.0 });
+        reduced.tubes[0].settings = Some(applied);
         reduced.solutions.clear();
         reduced.solution_errors.clear();
         app.world_mut().resource_mut::<GameState>().weapons = Some(reduced);
         app.update();
-        assert_eq!(app.world().resource::<WeaponUi>().tube, 0);
-        assert!(app.world().resource::<WeaponUi>().confirmation.is_none());
+        let ui = app.world().resource::<WeaponUi>();
+        assert_eq!(ui.tube, 0);
+        assert!(ui.confirmation.is_none());
+        assert_eq!(ui.target, Some(applied.target));
+        assert_eq!((ui.map_x, ui.map_y, ui.depth), (100.0, 800.0, 4.0));
     }
 }

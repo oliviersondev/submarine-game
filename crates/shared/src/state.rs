@@ -469,6 +469,8 @@ pub enum ShotTarget {
     Sonar(TrackId),
     /// Revision of the Captain's explicitly applied visual estimate.
     Visual(u64),
+    /// A player estimate in the fictional game map's coordinate space.
+    Manual { map_x: f32, map_y: f32 },
 }
 
 impl std::fmt::Display for ShotTarget {
@@ -476,6 +478,7 @@ impl std::fmt::Display for ShotTarget {
         match self {
             Self::Sonar(id) => write!(f, "P{}", id.0),
             Self::Visual(revision) => write!(f, "Visuel r{}", revision),
+            Self::Manual { .. } => f.write_str("Estimation manuelle"),
         }
     }
 }

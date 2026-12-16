@@ -155,6 +155,9 @@ impl Weapons {
         use PlayerCommand::*;
         use TubePhase::*;
         if let OrderWeaponsBot { target } = command {
+            if matches!(target, shared::ShotTarget::Manual { .. }) {
+                return Err(ProtocolError::InvalidShotSettings);
+            }
             resolve_solution(
                 state,
                 tracks,
@@ -347,6 +350,7 @@ impl Weapons {
             shared::ShotTarget::Visual(revision) => {
                 self.visual_target.is_none_or(|v| v.revision != revision)
             }
+            shared::ShotTarget::Manual { .. } => true,
         }) {
             // Recuperer le tube apres la perte d'une piste au lieu de bloquer
             // indefiniment le bot. Une munition non tiree reste chargee.
@@ -532,6 +536,7 @@ fn resolve_solution(
     validate_settings(settings, config)?;
     let estimated;
     let mut visual_age = None;
+    let manual = matches!(settings.target, shared::ShotTarget::Manual { .. });
     let track = match settings.target {
         shared::ShotTarget::Sonar(id) => tracks
             .iter()
@@ -559,6 +564,29 @@ fn resolve_solution(
                 distance_uncertainty: Some(0.0),
                 heading: Some(v.heading),
                 speed: Some(v.speed),
+                classification: shared::ContactClassification::Unknown,
+                confidence: 0.0,
+                last_observation_tick: 0,
+                shared: true,
+            };
+            &estimated
+        }
+        shared::ShotTarget::Manual { map_x, map_y } => {
+            if !map_x.is_finite() || !map_y.is_finite() {
+                return Err(ProtocolError::InvalidShotSettings);
+            }
+            let dx = map_x - state.x;
+            let dy = map_y - state.y;
+            // Private adapter for a stationary point in the game. It is never
+            // inserted in the sonar tracks, snapshots of contacts, or world.
+            estimated = TrackEstimate {
+                id: shared::TrackId(0),
+                bearing: dx.atan2(dy).to_degrees().rem_euclid(360.0),
+                bearing_uncertainty: 0.0,
+                distance: Some(dx.hypot(dy)),
+                distance_uncertainty: Some(0.0),
+                heading: Some(0.0),
+                speed: Some(0.0),
                 classification: shared::ContactClassification::Unknown,
                 confidence: 0.0,
                 last_observation_tick: 0,
@@ -620,7 +648,9 @@ fn resolve_solution(
             "Estimation visuelle manuelle / observation agee de {age:.0}s / precision inconnue"
         ));
     }
-    if visual_age.is_none() && track.confidence < 70.0 {
+    if manual {
+        warnings.push("Estimation manuelle / precision inconnue".into());
+    } else if visual_age.is_none() && track.confidence < 70.0 {
         warnings.push("Piste peu fiable".into());
     }
     if track.distance_uncertainty.unwrap_or(distance) > 300.0 {
@@ -635,7 +665,7 @@ fn resolve_solution(
     Ok(FiringSolution {
         bearing,
         run_seconds: time,
-        uncertainty_meters: visual_age.is_none().then_some(
+        uncertainty_meters: (!manual && visual_age.is_none()).then_some(
             track.distance_uncertainty.unwrap_or(distance)
                 + distance * track.bearing_uncertainty.to_radians().sin().abs(),
         ),
