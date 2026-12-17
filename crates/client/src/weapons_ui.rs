@@ -804,6 +804,52 @@ mod tests {
     }
 
     #[test]
+    fn captain_can_authorize_the_manual_settings_applied_by_human_weapons() {
+        let settings = ShotSettings::for_source(ShotTarget::Manual { map_x: 120.0, map_y: 800.0 });
+        let mut weapons = lost_target();
+        weapons.tubes[0].settings = Some(settings);
+        let mut app = App::new();
+        let mut player = LocalPlayer::default();
+        player.role = Some(CrewRole::Captain);
+        app.insert_resource(player)
+            .insert_resource(GameState {
+                game_started: true,
+                weapons: Some(weapons),
+                tactical: Some(shared::TacticalMeasurements { shared_tracks: vec![] }),
+                lobby: Some(shared::LobbySnapshot {
+                    briefing: shared::MissionBriefing::level_one(1),
+                    room_id: shared::RoomId("TEST".into()),
+                    phase: shared::LobbyPhase::Running,
+                    slots: vec![shared::RoleSlot {
+                        role: CrewRole::Weapons,
+                        occupant: shared::RoleOccupant::Human { player_id: shared::PlayerId(2), ready: true },
+                    }],
+                }),
+                ..default()
+            })
+            .init_resource::<WeaponUi>()
+            .init_resource::<CommandQueue>()
+            .add_message::<ButtonActivated>()
+            .add_systems(Startup, |mut commands: Commands| {
+                commands.spawn(Node::default()).with_children(spawn);
+            })
+            .add_systems(Update, (buttons, update).chain());
+        app.update();
+        let world = app.world_mut();
+        let (button, children) = world.query::<(Entity, &Action, &Children)>().iter(world)
+            .find_map(|(entity, action, children)| matches!(action, Action::Prepare).then_some((entity, children.to_vec())))
+            .expect("the real Autoriser button must exist");
+        assert_eq!(world.get::<Node>(button).unwrap().display, Display::Flex);
+        assert!(children.iter().any(|child| world.get::<Text>(*child).is_some_and(|text| text.0 == "Autoriser")));
+        assert!(world.resource::<CommandQueue>().queued_mission_commands().is_empty());
+        world.write_message(ButtonActivated(button));
+        app.update();
+        assert!(matches!(app.world().resource::<CommandQueue>().queued_mission_commands(),
+            [shared::MissionCommand::Player { command: PlayerCommand::AuthorizeShot { tube: 0, settings: applied }, .. }]
+                if *applied == settings));
+    }
+
+    #[test]
     fn applied_manual_summary_uses_server_settings_not_local_draft() {
         let applied = ShotSettings::for_source(ShotTarget::Manual { map_x: 120.0, map_y: 800.0 });
         let draft = ShotSettings::for_source(ShotTarget::Manual { map_x: 900.0, map_y: 700.0 });
