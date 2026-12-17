@@ -167,6 +167,7 @@ pub struct LocalPlayer {
 #[derive(Resource, Default)]
 pub struct GameState {
     pub mission: Option<shared::MissionProgress>,
+    pub mission_report: Option<shared::MissionReport>,
     pub lobby: Option<LobbySnapshot>,
     pub previous_submarine: Option<SubmarineSnapshot>,
     pub submarine: Option<SubmarineSnapshot>,
@@ -442,6 +443,7 @@ fn handle_server_message(
         ServerPayload::MissionStarted { config } => {
             state.game_started = true;
             state.mission = None; // Mission rules/progress arrive in the authoritative snapshot.
+            state.mission_report = None;
             state.weapons_config = Some(config.weapons);
             state.periscope_config = Some(config.periscope);
             state.events.clear();
@@ -457,6 +459,7 @@ fn handle_server_message(
             if snapshot_id > state.snapshot_id {
                 commands.reconcile(&mission.submarine);
                 state.mission = Some(mission.progress);
+                state.mission_report = mission.report;
                 state.previous_submarine = state.submarine.replace(mission.submarine);
                 state.sonar = mission.sonar;
                 state.tactical = mission.tactical;

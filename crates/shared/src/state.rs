@@ -449,6 +449,7 @@ pub struct MissionSnapshot {
     pub sonar: Option<SonarMeasurements>,
     pub tactical: Option<TacticalMeasurements>,
     pub weapons: Option<WeaponsMeasurements>,
+    pub report: Option<crate::MissionReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

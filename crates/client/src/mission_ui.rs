@@ -3,6 +3,9 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use shared::{MissionBriefing, MissionDefeat, MissionPhase};
 
+#[path = "mission_report_text.rs"]
+mod mission_report_text;
+
 use crate::button_activation::{self, ButtonActivated};
 use crate::network::{GameState, NetworkReceiveSet};
 
@@ -278,15 +281,13 @@ fn update(
     };
     heading.0 = phase_title(phase).into();
     detail.0 = briefing_text(briefing);
-    if let Some(mission) = state.mission {
-        if mission.phase.finished() {
-            let own = state
-                .submarine
-                .as_ref()
-                .map(|s| format!("\nCoque restante : {:.0}%", s.common.damage.hull_integrity))
-                .unwrap_or_default();
-            detail.0 = format!("{}\nDuree : {:.0} min {:.0} s{}\n\nLa simulation est arretee. Pour une nouvelle mission, rechargez la page et creez une nouvelle salle.\n\n{}", phase_title(Some(mission.phase)), (mission.elapsed_seconds / 60.0).floor(), mission.elapsed_seconds % 60.0, own, briefing_text(briefing));
-        }
+    if let Some(report) = &state.mission_report {
+        detail.0 = format!(
+            "{}\n\nOBJECTIF\nDétruire le cargo prioritaire et rejoindre l’extraction en vie.\n\n{}\n{}",
+            phase_title(Some(report.progress.phase)),
+            mission_report_text::report_text(report),
+            briefing_text(report.progress.briefing),
+        );
     }
     for (part, mut node) in &mut parts {
         let (x, y, w, h) = crate::silhouette::parts(briefing.target)[part.0];
