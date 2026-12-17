@@ -334,7 +334,9 @@ fn wide_command_layout(width: f32) -> bool {
 fn station_section_hidden(section: StationSection, pilot_human: bool, weapons_human: bool) -> bool {
     matches!(
         (section, pilot_human, weapons_human),
-        (StationSection::Pilot, true, _) | (StationSection::Weapons, _, true)
+        (StationSection::Pilot, true, _)
+            | (StationSection::Weapons, _, true)
+            | (StationSection::TacticalEstimate, _, true)
     )
 }
 
@@ -1300,17 +1302,74 @@ mod tests {
             for (section, node) in world.query::<(&StationSection, &Node)>().iter(world) {
                 let expected_hidden = match section {
                     StationSection::Pilot => pilot_human,
-                    StationSection::Weapons => weapons_human,
+                    StationSection::Weapons | StationSection::TacticalEstimate => weapons_human,
                     _ => false,
                 };
                 assert_eq!(node.display, if expected_hidden { Display::None } else { Display::Flex });
             }
-            let share = world
-                .query_filtered::<&Visibility, With<Action>>()
-                .iter(world)
-                .any(|visibility| *visibility == Visibility::Inherited);
-            assert!(share, "tactical actions remain available for {pilot_human}/{weapons_human}");
+            if weapons_human {
+                // Returning Weapons to a bot on the same World rebuilds the visible layout.
+                let mut lobby = world.resource_mut::<GameState>();
+                lobby.lobby.as_mut().unwrap().slots[1].occupant = shared::RoleOccupant::Bot;
+                drop(lobby);
+                world.run_system_once(update_station_sections).unwrap();
+                for (section, node) in world.query::<(&StationSection, &Node)>().iter(world) {
+                    let expected_hidden = section == &StationSection::Pilot && pilot_human;
+                    assert_eq!(node.display, if expected_hidden { Display::None } else { Display::Flex });
+                }
+            }
         }
+    }
+
+    #[test]
+    fn captain_can_share_a_contact_while_human_weapons_hides_tactical_estimate() {
+        let contact = VisualContactId(42);
+        let mut app = App::new();
+        let mut player = LocalPlayer::default();
+        player.role = Some(CrewRole::Captain);
+        app.insert_resource(player)
+            .insert_resource(PeriscopeUi { open: true, selected_contact: Some(contact), ..default() })
+            .insert_resource(GameState {
+                game_started: true,
+                periscope: Some(scope()),
+                visual_contacts: vec![shared::VisualContact {
+                    id: contact, bearing: 0.0, kind: SilhouetteKind::SingleFunnelCargo,
+                    observed_at: 0.0, age: 0.0, old: false, shared: false,
+                    origin_x: 0.0, origin_y: 0.0,
+                }],
+                lobby: Some(shared::LobbySnapshot {
+                    briefing: shared::MissionBriefing::level_one(1),
+                    room_id: shared::RoomId("TEST".into()),
+                    phase: shared::LobbyPhase::Running,
+                    slots: vec![shared::RoleSlot {
+                        role: CrewRole::Weapons,
+                        occupant: shared::RoleOccupant::Human { player_id: shared::PlayerId(2), ready: true },
+                    }],
+                }),
+                ..default()
+            })
+            .init_resource::<Time<Real>>()
+            .init_resource::<CommandQueue>()
+            .add_message::<ButtonActivated>()
+            .add_systems(Startup, spawn)
+            .add_systems(Update, (update_station_sections, buttons, update).chain());
+        app.update();
+        let world = app.world_mut();
+        let (button, children) = world.query::<(Entity, &Action, &Children)>().iter(world)
+            .find_map(|(entity, action, children)| matches!(action, Action::Share).then_some((entity, children.to_vec())))
+            .expect("the real PARTAGER button must exist");
+        assert!(children.iter().any(|child| world.get::<Text>(*child).is_some_and(|text| text.0 == "PARTAGER")));
+        let mut ancestor = Some(button);
+        while let Some(entity) = ancestor {
+            assert_ne!(world.get::<Node>(entity).map(|node| node.display), Some(Display::None));
+            assert_ne!(world.get::<Visibility>(entity), Some(&Visibility::Hidden));
+            ancestor = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        }
+        assert!(world.resource::<CommandQueue>().queued_mission_commands().is_empty());
+        world.write_message(ButtonActivated(button));
+        app.update();
+        assert!(matches!(app.world().resource::<CommandQueue>().queued_mission_commands(),
+            [shared::MissionCommand::Player { command: PlayerCommand::ShareVisualContact(id), .. }] if *id == contact));
     }
 
     #[test]
