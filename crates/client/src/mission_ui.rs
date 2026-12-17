@@ -303,6 +303,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mission_panel_can_be_closed_and_reopened_by_the_open_control() {
+        let progress = shared::MissionProgress {
+            briefing: MissionBriefing::level_one(1),
+            phase: MissionPhase::Victory,
+            elapsed_seconds: 30.0,
+        };
+        let mut state = GameState::default();
+        state.mission = Some(progress);
+        state.mission_report = Some(shared::MissionReport {
+            progress,
+            hull_integrity: 93.0,
+            objective_destroyed_tick: None,
+            timeline: vec![],
+            timeline_truncated: false,
+            engineering: None,
+            ammunition: None,
+            navigation: None,
+        });
+        let mut app = App::new();
+        app.insert_resource(state)
+            .add_message::<ButtonActivated>()
+            .add_message::<MouseWheel>()
+            .add_plugins(MissionUiPlugin);
+        app.update();
+        let world = app.world_mut();
+        let panel = world
+            .query_filtered::<Entity, With<Panel>>()
+            .single(world)
+            .unwrap();
+        let close = world
+            .query_filtered::<Entity, With<Close>>()
+            .single(world)
+            .unwrap();
+        let open = world
+            .query_filtered::<Entity, With<Open>>()
+            .single(world)
+            .unwrap();
+        let detail = world
+            .query_filtered::<Entity, With<Detail>>()
+            .single(world)
+            .unwrap();
+        assert_eq!(world.get::<Visibility>(panel), Some(&Visibility::Visible));
+        let shown = world.get::<Text>(detail).unwrap().0.clone();
+        assert!(shown.contains("Coque restante : 93%"));
+
+        world.write_message(ButtonActivated(close));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Hidden)
+        );
+        app.update(); // An unchanged terminal snapshot does not reopen the panel.
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Hidden)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(open),
+            Some(&Visibility::Visible)
+        );
+        app.world_mut().write_message(ButtonActivated(open));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Visible)
+        );
+        assert_eq!(app.world().get::<Text>(detail).unwrap().0, shown);
+    }
+
+    #[test]
     fn briefing_profile_constrains_only_width_and_preserves_cargo_aspect() {
         let node = profile_canvas_node();
         assert_eq!(node.width, percent(90));

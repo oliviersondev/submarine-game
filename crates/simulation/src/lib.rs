@@ -1902,3 +1902,18 @@ pub fn extraction_report_fixture(secondary_impact: bool) -> Simulation {
     assert!(!sim.periscope_measurements().raised);
     sim
 }
+
+#[cfg(feature = "test-fixtures")]
+pub fn damage_control_report_fixture(active: bool) -> Simulation {
+    let mut sim = extraction_report_fixture(false);
+    if active {
+        sim.damage.compartments[0].fire = 1.0;
+        sim.apply_command(PlayerCommand::StartDamageControl {
+            compartment: 0,
+            action: shared::DamageControlAction::Extinguish,
+        })
+        .unwrap();
+    }
+    assert_eq!(sim.damage.intervention.is_some(), active);
+    sim
+}

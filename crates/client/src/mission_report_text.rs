@@ -120,7 +120,7 @@ fn action_description(action: MissionReportAction) -> String {
             "Intervention de contrôle des dégâts engagée.".into()
         }
         MissionReportAction::DamageControlCancelled => {
-            "Intervention de contrôle des dégâts annulée.".into()
+            "Demande d’annulation de contrôle des dégâts acceptée.".into()
         }
     }
 }
@@ -194,6 +194,30 @@ mod tests {
         let text = report_text(&report);
         assert!(!text.contains("Cargo prioritaire détruit"));
         assert!(!text.contains("Ping entendu"));
+    }
+
+    #[test]
+    fn cancellation_entry_reports_an_accepted_request_not_a_confirmed_effect() {
+        let report = MissionReport {
+            progress: MissionProgress {
+                briefing: MissionBriefing::level_one(1),
+                phase: MissionPhase::Victory,
+                elapsed_seconds: 1.0,
+            },
+            hull_integrity: 100.0,
+            objective_destroyed_tick: None,
+            timeline: vec![MissionReportEntry {
+                tick: 1,
+                fact: MissionReportFact::Action(MissionReportAction::DamageControlCancelled),
+            }],
+            timeline_truncated: false,
+            engineering: None,
+            ammunition: None,
+            navigation: None,
+        };
+        let text = report_text(&report);
+        assert!(text.contains("Demande d’annulation de contrôle des dégâts acceptée"));
+        assert!(!text.contains("Intervention de contrôle des dégâts annulée"));
     }
 
     #[test]

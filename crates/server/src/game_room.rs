@@ -607,6 +607,53 @@ mod tests {
     }
 
     #[test]
+    fn terminal_engineering_report_records_cancellation_as_an_accepted_request() {
+        for active in [false, true] {
+            let mut sim = simulation::damage_control_report_fixture(active);
+            let mut log = ReportLog::default();
+            let (tx, mut rx) = mpsc::channel(16);
+            let role = CrewRole::Engineer;
+            let player_id = PlayerId(1);
+            let players = HashMap::from([(player_id, (role, tx))]);
+            let roles = CrewRole::ALL.into_iter().collect();
+            handle_command_logged(
+                &mut sim,
+                &players,
+                &roles,
+                GameRoomCommand {
+                    player_id,
+                    role,
+                    command_id: CommandId(1),
+                    action: GameRoomAction::Player(PlayerCommand::CancelDamageControl),
+                },
+                &mut log,
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap().payload,
+                ServerPayload::CommandAccepted { .. }
+            ));
+            assert!(sim.damage_control_status().intervention.is_none());
+            advance_room(&mut sim, &players, &roles, &mut log);
+            send_snapshots(&players, &sim, 1, &log);
+            let report = std::iter::from_fn(|| rx.try_recv().ok())
+                .find_map(|message| {
+                    let frame = shared::codec::encode(&message);
+                    match shared::codec::decode::<ServerMessage>(&frame)
+                        .unwrap()
+                        .payload
+                    {
+                        ServerPayload::Snapshot { mission, .. } => mission.report,
+                        _ => None,
+                    }
+                })
+                .expect("terminal engineering report");
+            let text = client_report_text::report_text(&report);
+            assert!(text.contains("Demande d’annulation de contrôle des dégâts acceptée"));
+            assert!(!text.contains("Intervention de contrôle des dégâts annulée"));
+        }
+    }
+
+    #[test]
     fn real_terminal_announcement_is_public_but_unobserved_secondary_sink_is_not() {
         let replay = |secondary_impact| {
             let mut sim = simulation::extraction_report_fixture(secondary_impact);
