@@ -39,21 +39,7 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                if !human_roles.contains(&CrewRole::Engineer) {
-                    sim.automate_engineer();
-                }
-                for event in sim.tick(0.05) {
-                    reports.record(sim.tick, &event);
-                    broadcast(&players, ServerPayload::Event { tick: sim.tick, event });
-                }
-                if !human_roles.contains(&CrewRole::Sonar) {
-                    sim.automate_sonar();
-                }
-                for event in sim.automate_weapons(!human_roles.contains(&CrewRole::Weapons), !human_roles.contains(&CrewRole::Captain)) {
-                    reports.record(sim.tick, &event);
-                    broadcast(&players, ServerPayload::Event { tick: sim.tick, event });
-                }
-                reports.freeze(&sim);
+                advance_room(&mut sim, &players, &human_roles, &mut reports);
                 snapshot_id = snapshot_id.wrapping_add(1);
                 send_snapshots(&players, &sim, snapshot_id, &reports);
             }
@@ -65,6 +51,44 @@ pub async fn run(
             }
         }
     }
+}
+
+fn advance_room(
+    sim: &mut Simulation,
+    players: &HashMap<PlayerId, (CrewRole, mpsc::Sender<ServerMessage>)>,
+    human_roles: &HashSet<CrewRole>,
+    reports: &mut ReportLog,
+) {
+    if !human_roles.contains(&CrewRole::Engineer) {
+        sim.automate_engineer();
+    }
+    for event in sim.tick(0.05) {
+        reports.record(sim.tick, &event);
+        broadcast(
+            players,
+            ServerPayload::Event {
+                tick: sim.tick,
+                event,
+            },
+        );
+    }
+    if !human_roles.contains(&CrewRole::Sonar) {
+        sim.automate_sonar();
+    }
+    for event in sim.automate_weapons(
+        !human_roles.contains(&CrewRole::Weapons),
+        !human_roles.contains(&CrewRole::Captain),
+    ) {
+        reports.record(sim.tick, &event);
+        broadcast(
+            players,
+            ServerPayload::Event {
+                tick: sim.tick,
+                event,
+            },
+        );
+    }
+    reports.freeze(sim);
 }
 
 #[cfg(test)]
@@ -456,6 +480,11 @@ fn project_submarine(sim: &Simulation, role: CrewRole) -> SubmarineSnapshot {
     }
 }
 
+// Exercise the exact client presentation code on decoded server reports, without Bevy.
+#[cfg(test)]
+#[path = "../../client/src/mission_report_text.rs"]
+mod client_report_text;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,13 +560,12 @@ mod tests {
             bearing_uncertainty: 5.0,
         };
         log.record(tick, &ping);
-        log.record(tick, &GameEvent::ObjectiveDestroyed);
         log.freeze(&sim);
         let before: Vec<_> = CrewRole::ALL
             .into_iter()
             .map(|role| {
                 let report = log.report(role).expect("terminal report");
-                assert_eq!(report.objective_destroyed_tick, Some(tick));
+                assert_eq!(report.objective_destroyed_tick, None);
                 let expected = matches!(role, CrewRole::Captain | CrewRole::Sonar).then(|| {
                     MissionReportEntry {
                         tick,
@@ -579,27 +607,52 @@ mod tests {
     }
 
     #[test]
-    fn private_world_seed_differences_do_not_change_equal_observation_reports() {
-        let replay = |seed| {
-            let mut sim = Simulation::with_config(MissionConfig::new(seed));
+    fn real_terminal_announcement_is_public_but_unobserved_secondary_sink_is_not() {
+        let replay = |secondary_impact| {
+            let mut sim = simulation::extraction_report_fixture(secondary_impact);
             let mut log = ReportLog::default();
-            sim.state.hull_integrity = 0.0;
-            sim.state.depth = sim.config.submarine.crush_depth + 10.0;
-            let events = sim.tick(1.1);
-            for event in &events {
-                log.record(sim.tick, event);
+            let mut players = HashMap::new();
+            let mut receivers = Vec::new();
+            for (id, role) in CrewRole::ALL.into_iter().enumerate() {
+                let (tx, rx) = mpsc::channel(16);
+                players.insert(PlayerId(id as u64), (role, tx));
+                receivers.push(rx);
             }
-            log.freeze(&sim);
-            let bytes = CrewRole::ALL.map(|role| {
-                let mut projection = project_mission(&sim, role);
-                projection.report = log.report(role);
-                assert!(projection.report.is_some());
-                shared::codec::encode(&projection)
-            });
-            (events, bytes)
+            let roles = CrewRole::ALL.into_iter().collect();
+            advance_room(&mut sim, &players, &roles, &mut log);
+            assert_eq!(sim.mission_progress().phase, shared::MissionPhase::Victory);
+            let tick = sim.tick;
+            send_snapshots(&players, &sim, 1, &log);
+            advance_room(&mut sim, &players, &roles, &mut log);
+            send_snapshots(&players, &sim, 2, &log);
+            receivers.into_iter().map(|mut rx| {
+                let mut events = Vec::new();
+                let mut snapshots = Vec::new();
+                while let Ok(message) = rx.try_recv() {
+                    let frame = shared::codec::encode(&message);
+                    match shared::codec::decode::<ServerMessage>(&frame).unwrap().payload {
+                        ServerPayload::Event { event, .. } => events.push(event),
+                        ServerPayload::Snapshot { mission, .. } => {
+                            let report = mission.report.as_ref().expect("terminal report");
+                            assert_eq!(report.objective_destroyed_tick, Some(tick));
+                            assert!(report.timeline.iter().all(|entry| !matches!(entry.fact,
+                                MissionReportFact::Event(GameEvent::TorpedoImpact { .. } | GameEvent::SurfaceExplosionObserved { .. }))));
+                            let text = client_report_text::report_text(report);
+                            assert!(text.contains("Cargo prioritaire détruit — annonce officielle, sans attribution."));
+                            assert!(!text.contains("Impact signalé"));
+                            assert!(!text.contains("Gerbe observée"));
+                            snapshots.push((shared::codec::encode(&mission), text));
+                        }
+                        payload => panic!("unexpected payload: {payload:?}"),
+                    }
+                }
+                assert_eq!(events.iter().filter(|e| **e == GameEvent::ObjectiveDestroyed).count(), 1);
+                assert_eq!(snapshots.len(), 2);
+                assert_eq!(snapshots[0], snapshots[1]);
+                (events, snapshots)
+            }).collect::<Vec<_>>()
         };
-        // Same briefing and target silhouette parity; World::new uses the full seed.
-        assert_eq!(replay(42), replay(44));
+        assert_eq!(replay(false), replay(true));
     }
 
     #[test]

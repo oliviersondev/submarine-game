@@ -6,4 +6,8 @@ edition = "2021"
 [dependencies]
 shared = { path = "../shared" }
 
+[features]
+# Controlled simulation scenarios for server integration tests only.
+test-fixtures = []
+
 [dev-dependencies]

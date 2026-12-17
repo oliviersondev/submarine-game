@@ -63,17 +63,19 @@ pub(crate) fn report_text(report: &MissionReport) -> String {
     if let Some(engineering) = &report.engineering {
         let _ = writeln!(
             text,
-            "\nINGÉNIERIE — état final\nBatterie : {:.0}% · oxygène : {:.0}% · charge : {:.0}%",
-            engineering.battery, engineering.oxygen, engineering.electrical_load
+            "\nINGÉNIERIE — état final\nBatterie : {}% · oxygène : {}% · charge : {} %/s",
+            display_tenth(engineering.battery),
+            display_tenth(engineering.oxygen),
+            display_tenth(engineering.electrical_load)
         );
         for (index, compartment) in engineering.compartments.iter().enumerate() {
             let _ = writeln!(
                 text,
-                "Compartiment {} : intégrité {:.0}%, eau {:.0}%, feu {:.0}%.",
+                "Compartiment {} : intégrité {}%, eau {}%, feu {}%.",
                 index + 1,
-                compartment.integrity,
-                compartment.flooding,
-                compartment.fire
+                display_tenth(compartment.integrity),
+                display_tenth(compartment.flooding),
+                display_tenth(compartment.fire)
             );
         }
         if !engineering.damage_history.is_empty() {
@@ -90,6 +92,14 @@ pub(crate) fn report_text(report: &MissionReport) -> String {
         }
     }
     text
+}
+
+fn display_tenth(value: f32) -> String {
+    if value > 0.0 && value < 0.05 {
+        "<0.1".into()
+    } else {
+        format!("{value:.1}")
+    }
 }
 
 fn action_description(action: MissionReportAction) -> String {
@@ -184,5 +194,45 @@ mod tests {
         let text = report_text(&report);
         assert!(!text.contains("Cargo prioritaire détruit"));
         assert!(!text.contains("Ping entendu"));
+    }
+
+    #[test]
+    fn engineering_report_does_not_round_away_small_positive_values() {
+        let report = MissionReport {
+            progress: MissionProgress {
+                briefing: MissionBriefing::level_one(1),
+                phase: MissionPhase::Victory,
+                elapsed_seconds: 1.0,
+            },
+            hull_integrity: 100.0,
+            objective_destroyed_tick: None,
+            timeline: vec![],
+            timeline_truncated: false,
+            engineering: Some(shared::EngineeringMeasurements {
+                propulsion: Default::default(),
+                battery: 0.0,
+                oxygen: 0.0,
+                electrical_load: 0.1,
+                air_intake_available: true,
+                compartments: [
+                    shared::CompartmentState {
+                        flooding: 0.02,
+                        fire: 0.3,
+                        ..Default::default()
+                    },
+                    shared::CompartmentState::default(),
+                    shared::CompartmentState::default(),
+                ],
+                damage_history: vec![],
+                damage_control: Default::default(),
+            }),
+            ammunition: None,
+            navigation: None,
+        };
+        let text = report_text(&report);
+        assert!(text.contains("charge : 0.1 %/s"));
+        assert!(text.contains("oxygène : 0.0%"));
+        assert!(text.contains("eau <0.1%, feu 0.3%"));
+        assert!(text.contains("eau 0.0%, feu 0.0%"));
     }
 }

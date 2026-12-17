@@ -1865,3 +1865,40 @@ mod tests {
         sim
     }
 }
+
+/// Test-only setup: the next real tick confirms the objective at extraction.
+/// Optionally add an unobserved, genuine impact on the other cargo.
+#[cfg(feature = "test-fixtures")]
+pub fn extraction_report_fixture(secondary_impact: bool) -> Simulation {
+    let mut sim = Simulation::with_config(MissionConfig::new(42));
+    let impact = |sim: &mut Simulation, index: usize| {
+        let vessel = &sim.world.vessels[index];
+        let (x, y) = (vessel.x, vessel.y);
+        assert_eq!(
+            sim.world.impact(
+                x,
+                y,
+                x,
+                y,
+                2.0,
+                shared::WeaponsConfig {
+                    damage: 100.0,
+                    ..sim.config.weapons
+                }
+            ),
+            Some(true)
+        );
+    };
+    impact(&mut sim, 0);
+    if secondary_impact {
+        impact(&mut sim, 1);
+    }
+    assert!(!sim.world.vessels[0].afloat());
+    assert_eq!(!sim.world.vessels[1].afloat(), secondary_impact);
+    let zone = sim.mission.briefing.extraction;
+    sim.state.x = zone.x;
+    sim.state.y = zone.y;
+    assert_eq!(sim.mission.phase, shared::MissionPhase::Attack);
+    assert!(!sim.periscope_measurements().raised);
+    sim
+}
