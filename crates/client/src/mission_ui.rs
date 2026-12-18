@@ -56,7 +56,11 @@ fn profile_canvas_node() -> Node {
     }
 }
 
-fn setup(mut commands: Commands) {
+fn setup(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
+    // Bevy's bundled subset lacks the French glyphs used in the mission report.
+    let detail_font = fonts.add(Font::from_bytes(
+        include_bytes!("../fonts/DejaVuSansMono.ttf").to_vec(),
+    ));
     let mut open = commands.spawn((
         Open,
         Button,
@@ -158,6 +162,7 @@ fn setup(mut commands: Commands) {
                 Detail,
                 Text::new(""),
                 TextFont {
+                    font: detail_font.into(),
                     font_size: FontSize::Px(15.0),
                     ..default()
                 },
@@ -323,6 +328,7 @@ mod tests {
         });
         let mut app = App::new();
         app.insert_resource(state)
+            .init_resource::<Assets<Font>>()
             .add_message::<ButtonActivated>()
             .add_message::<MouseWheel>()
             .add_plugins(MissionUiPlugin);
@@ -344,6 +350,12 @@ mod tests {
             .query_filtered::<Entity, With<Detail>>()
             .single(world)
             .unwrap();
+        let bevy::text::FontSource::Handle(font) = &world.get::<TextFont>(detail).unwrap().font
+        else {
+            panic!("expected a font embedded in the client");
+        };
+        assert_ne!(font, &Handle::<Font>::default());
+        assert!(world.resource::<Assets<Font>>().contains(font.id()));
         assert_eq!(world.get::<Visibility>(panel), Some(&Visibility::Visible));
         let shown = world.get::<Text>(detail).unwrap().0.clone();
         assert!(shown.contains("Coque restante : 93%"));
