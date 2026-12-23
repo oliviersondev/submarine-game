@@ -3,6 +3,9 @@ use bevy::prelude::*;
 use bevy::ui::RelativeCursorPosition;
 use shared::{MissionBriefing, MissionDefeat, MissionPhase};
 
+#[path = "mission_report_text.rs"]
+mod mission_report_text;
+
 use crate::button_activation::{self, ButtonActivated};
 use crate::network::{GameState, NetworkReceiveSet};
 
@@ -53,7 +56,11 @@ fn profile_canvas_node() -> Node {
     }
 }
 
-fn setup(mut commands: Commands) {
+fn setup(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
+    // Bevy's bundled subset lacks the French glyphs used in the mission report.
+    let detail_font = fonts.add(Font::from_bytes(
+        include_bytes!("../fonts/DejaVuSansMono.ttf").to_vec(),
+    ));
     let mut open = commands.spawn((
         Open,
         Button,
@@ -155,6 +162,7 @@ fn setup(mut commands: Commands) {
                 Detail,
                 Text::new(""),
                 TextFont {
+                    font: detail_font.into(),
                     font_size: FontSize::Px(15.0),
                     ..default()
                 },
@@ -278,15 +286,13 @@ fn update(
     };
     heading.0 = phase_title(phase).into();
     detail.0 = briefing_text(briefing);
-    if let Some(mission) = state.mission {
-        if mission.phase.finished() {
-            let own = state
-                .submarine
-                .as_ref()
-                .map(|s| format!("\nCoque restante : {:.0}%", s.common.damage.hull_integrity))
-                .unwrap_or_default();
-            detail.0 = format!("{}\nDuree : {:.0} min {:.0} s{}\n\nLa simulation est arretee. Pour une nouvelle mission, rechargez la page et creez une nouvelle salle.\n\n{}", phase_title(Some(mission.phase)), (mission.elapsed_seconds / 60.0).floor(), mission.elapsed_seconds % 60.0, own, briefing_text(briefing));
-        }
+    if let Some(report) = &state.mission_report {
+        detail.0 = format!(
+            "{}\n\nOBJECTIF\nDétruire le cargo prioritaire et rejoindre l’extraction en vie.\n\n{}\n{}",
+            phase_title(Some(report.progress.phase)),
+            mission_report_text::report_text(report),
+            briefing_text(report.progress.briefing),
+        );
     }
     for (part, mut node) in &mut parts {
         let (x, y, w, h) = crate::silhouette::parts(briefing.target)[part.0];
@@ -300,6 +306,83 @@ fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mission_panel_can_be_closed_and_reopened_by_the_open_control() {
+        let progress = shared::MissionProgress {
+            briefing: MissionBriefing::level_one(1),
+            phase: MissionPhase::Victory,
+            elapsed_seconds: 30.0,
+        };
+        let mut state = GameState::default();
+        state.mission = Some(progress);
+        state.mission_report = Some(shared::MissionReport {
+            progress,
+            hull_integrity: 93.0,
+            objective_destroyed_tick: None,
+            timeline: vec![],
+            timeline_truncated: false,
+            engineering: None,
+            ammunition: None,
+            navigation: None,
+        });
+        let mut app = App::new();
+        app.insert_resource(state)
+            .init_resource::<Assets<Font>>()
+            .add_message::<ButtonActivated>()
+            .add_message::<MouseWheel>()
+            .add_plugins(MissionUiPlugin);
+        app.update();
+        let world = app.world_mut();
+        let panel = world
+            .query_filtered::<Entity, With<Panel>>()
+            .single(world)
+            .unwrap();
+        let close = world
+            .query_filtered::<Entity, With<Close>>()
+            .single(world)
+            .unwrap();
+        let open = world
+            .query_filtered::<Entity, With<Open>>()
+            .single(world)
+            .unwrap();
+        let detail = world
+            .query_filtered::<Entity, With<Detail>>()
+            .single(world)
+            .unwrap();
+        let bevy::text::FontSource::Handle(font) = &world.get::<TextFont>(detail).unwrap().font
+        else {
+            panic!("expected a font embedded in the client");
+        };
+        assert_ne!(font, &Handle::<Font>::default());
+        assert!(world.resource::<Assets<Font>>().contains(font.id()));
+        assert_eq!(world.get::<Visibility>(panel), Some(&Visibility::Visible));
+        let shown = world.get::<Text>(detail).unwrap().0.clone();
+        assert!(shown.contains("Coque restante : 93%"));
+
+        world.write_message(ButtonActivated(close));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Hidden)
+        );
+        app.update(); // An unchanged terminal snapshot does not reopen the panel.
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Hidden)
+        );
+        assert_eq!(
+            app.world().get::<Visibility>(open),
+            Some(&Visibility::Visible)
+        );
+        app.world_mut().write_message(ButtonActivated(open));
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(panel),
+            Some(&Visibility::Visible)
+        );
+        assert_eq!(app.world().get::<Text>(detail).unwrap().0, shown);
+    }
 
     #[test]
     fn briefing_profile_constrains_only_width_and_preserves_cargo_aspect() {

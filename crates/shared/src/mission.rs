@@ -62,3 +62,49 @@ pub struct MissionProgress {
     pub phase: MissionPhase,
     pub elapsed_seconds: f64,
 }
+
+/// Frozen server projection for one station. No private world state belongs here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissionReport {
+    pub progress: MissionProgress,
+    pub hull_integrity: f32,
+    pub objective_destroyed_tick: Option<u64>,
+    pub timeline: Vec<MissionReportEntry>,
+    pub timeline_truncated: bool,
+    pub engineering: Option<crate::EngineeringMeasurements>,
+    pub ammunition: Option<MissionAmmunition>,
+    pub navigation: Option<crate::PilotMeasurements>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissionReportEntry {
+    pub tick: u64,
+    pub fact: MissionReportFact,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MissionReportFact {
+    Event(crate::GameEvent),
+    Action(MissionReportAction),
+}
+
+/// Selected acknowledged actions of the station receiving the report.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum MissionReportAction {
+    Heading(f32),
+    Depth(f32),
+    Speed(f32),
+    PilotOrder,
+    ActivePing,
+    VisualEstimateShared,
+    TubeConfigured,
+    ShotAuthorized,
+    DamageControlStarted,
+    DamageControlCancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionAmmunition {
+    pub reserve: u8,
+    pub loaded_tubes: u8,
+}

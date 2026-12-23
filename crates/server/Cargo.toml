@@ -13,3 +13,6 @@ simulation = { path = "../simulation" }
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.5"
+
+[dev-dependencies]
+simulation = { path = "../simulation", features = ["test-fixtures"] }
